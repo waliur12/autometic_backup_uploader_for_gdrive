@@ -1,0 +1,4 @@
+User-agent: *
+Disallow:/metro/
+Disallow:/uploads/
+Disallow:/app_image/
