@@ -11,6 +11,7 @@ class GoogleDriveOAuthService
 {
     private Drive $drive;
     private Client $client;
+    private static array $folderCache = [];
 
     public function __construct()
     {
@@ -19,7 +20,7 @@ class GoogleDriveOAuthService
         $this->client->setClientId(config('google.client_id'));
         $this->client->setClientSecret(config('google.client_secret'));
         $this->client->setRedirectUri(config('google.redirect_uri'));
-        $this->client->addScope('https://www.googleapis.com/auth/drive'); // broader while debugging; change to drive.file later
+        $this->client->addScope('https://www.googleapis.com/auth/drive');
         $this->client->setAccessType('offline');
 
         $tokenData = GoogleToken::first();
@@ -28,7 +29,6 @@ class GoogleDriveOAuthService
             throw new \Exception('Google account not connected. Please authenticate first.');
         }
 
-        // IMPORTANT: tokenData->access_token must contain the full JSON string from Google (not only token text)
         $token = json_decode($tokenData->access_token, true);
 
         if (!$token || !isset($token['access_token'])) {
@@ -40,7 +40,6 @@ class GoogleDriveOAuthService
         // Refresh token if expired
         if ($this->client->isAccessTokenExpired()) {
             if (empty($token['refresh_token']) && !empty($tokenData->refresh_token)) {
-                // fallback: some earlier code stored refresh_token separately
                 $token['refresh_token'] = $tokenData->refresh_token;
             }
 
@@ -55,7 +54,6 @@ class GoogleDriveOAuthService
                 throw new \Exception('Failed to refresh token: ' . ($newToken['error_description'] ?? $newToken['error']));
             }
 
-            // Save full token JSON back to DB so later loads work
             $tokenData->update([
                 'access_token' => json_encode($newToken),
                 'refresh_token' => $newToken['refresh_token'] ?? ($token['refresh_token'] ?? $tokenData->refresh_token),
@@ -69,25 +67,35 @@ class GoogleDriveOAuthService
         $this->drive = new Drive($this->client);
     }
 
-
     /**
-     * Get or create a folder in Google Drive
+     * Get or create a folder with optional parent (supports nested folders)
      */
-    public function getOrCreateFolder(string $folderName)
+    public function getOrCreateFolder(string $folderName, ?string $parentId = null)
     {
+        $parentId = $parentId ?? config('google.folder_id', 'root');
+        $cacheKey = $parentId . '::' . $folderName;
+
+        // Check cache
+        if (isset(self::$folderCache[$cacheKey])) {
+            return self::$folderCache[$cacheKey];
+        }
+
         try {
             // Search for existing folder
+            $query = "mimeType='application/vnd.google-apps.folder' and name='{$folderName}' and '{$parentId}' in parents and trashed=false";
+
             $response = $this->drive->files->listFiles([
-                'q' => "mimeType='application/vnd.google-apps.folder' and name='{$folderName}' and trashed=false",
+                'q' => $query,
                 'spaces' => 'drive',
                 'fields' => 'files(id, name)',
+                'pageSize' => 1
             ]);
 
             $files = $response->getFiles();
 
             if (count($files) > 0) {
-                // Folder exists, return its ID
-                \Log::info('Using existing folder', ['folder_id' => $files[0]->id, 'name' => $folderName]);
+                self::$folderCache[$cacheKey] = $files[0]->id;
+                \Log::info('Using existing folder', ['folder_id' => $files[0]->id, 'name' => $folderName, 'parent' => $parentId]);
                 return $files[0]->id;
             }
 
@@ -95,13 +103,15 @@ class GoogleDriveOAuthService
             $folderMetadata = new DriveFile([
                 'name' => $folderName,
                 'mimeType' => 'application/vnd.google-apps.folder',
+                'parents' => [$parentId],
             ]);
 
             $folder = $this->drive->files->create($folderMetadata, [
                 'fields' => 'id, name'
             ]);
 
-            \Log::info('Created new folder', ['folder_id' => $folder->id, 'name' => $folderName]);
+            self::$folderCache[$cacheKey] = $folder->id;
+            \Log::info('Created new folder', ['folder_id' => $folder->id, 'name' => $folderName, 'parent' => $parentId]);
 
             return $folder->id;
         } catch (\Exception $e) {
@@ -111,7 +121,7 @@ class GoogleDriveOAuthService
     }
 
     /**
-     * Upload encrypted file to Google Drive
+     * Upload encrypted file to Google Drive with resumable upload for large files
      */
     public function uploadEncryptedFile(string $encryptedPath, string $name, ?string $folderId = null)
     {
@@ -134,38 +144,99 @@ class GoogleDriveOAuthService
             'parents' => [$folderId],
         ]);
 
-        // Use 'media' upload for bytes; if file is large you should switch to resumable implementation.
+        // Use resumable upload for files > 5MB
+        if ($fileSize > 5 * 1024 * 1024) {
+            return $this->resumableUpload($encryptedPath, $fileMetadata, $fileSize, $folderId);
+        }
+
+        // Simple upload for small files
         $content = file_get_contents($encryptedPath);
         if ($content === false) {
             throw new \Exception("Failed to read encrypted file");
         }
 
-        $response = $this->drive->files->create(
-            $fileMetadata,
-            [
-                'data' => $content,
-                'mimeType' => 'application/octet-stream',
-                'uploadType' => 'media', // media will upload raw bytes and return the file
-                'fields' => 'id,name,size,parents,webViewLink'
-            ]
+        try {
+            $response = $this->drive->files->create(
+                $fileMetadata,
+                [
+                    'data' => $content,
+                    'mimeType' => 'application/octet-stream',
+                    'uploadType' => 'media',
+                    'fields' => 'id,name,size,parents,webViewLink'
+                ]
+            );
+
+            if (!$response || !isset($response->id)) {
+                \Log::error('Drive upload returned empty response', ['resp' => $response]);
+                throw new \Exception('Upload failed - no file id returned');
+            }
+
+            return (object)[
+                'id' => $response->id,
+                'name' => $response->name ?? $name,
+                'size' => $response->size ?? $fileSize,
+                'webViewLink' => $response->webViewLink ?? null,
+                'parents' => $response->parents ?? [$folderId],
+                'folder_id' => $folderId,
+            ];
+        } catch (\Exception $e) {
+            \Log::error('Upload failed: ' . $e->getMessage());
+            throw $e;
+        }
+    }
+
+    /**
+     * Resumable upload for large files
+     */
+    private function resumableUpload(string $filePath, DriveFile $fileMetadata, int $fileSize, string $folderId)
+    {
+        $chunkSize = 1 * 1024 * 1024; // 1MB chunks
+
+        $this->client->setDefer(true);
+
+        $request = $this->drive->files->create($fileMetadata, [
+            'mimeType' => 'application/octet-stream',
+            'uploadType' => 'resumable',
+            'fields' => 'id,name,size,parents,webViewLink'
+        ]);
+
+        $media = new \Google\Http\MediaFileUpload(
+            $this->client,
+            $request,
+            'application/octet-stream',
+            null,
+            true,
+            $chunkSize
         );
 
-        if (!$response || !isset($response->id)) {
-            \Log::error('Drive upload returned empty response', ['resp' => $response]);
-            throw new \Exception('Upload failed - no file id returned');
+        $media->setFileSize($fileSize);
+
+        $status = false;
+        $handle = fopen($filePath, 'rb');
+
+        try {
+            while (!$status && !feof($handle)) {
+                $chunk = fread($handle, $chunkSize);
+                $status = $media->nextChunk($chunk);
+            }
+        } finally {
+            fclose($handle);
+            $this->client->setDefer(false);
         }
 
-        // Build useful return object/array for controller
+        if (!$status) {
+            throw new \Exception('Resumable upload failed');
+        }
+
         return (object)[
-            'id' => $response->id,
-            'name' => $response->name ?? $name,
-            'size' => $response->size ?? $fileSize,
-            'webViewLink' => $response->webViewLink ?? null,
-            'parents' => $response->parents ?? [$folderId],
+            'id' => $status->id,
+            'name' => $status->name ?? $fileMetadata->name,
+            'size' => $status->size ?? $fileSize,
+            'webViewLink' => $status->webViewLink ?? null,
+            'parents' => $status->parents ?? [$folderId],
             'folder_id' => $folderId,
         ];
     }
-
 
     /**
      * Download file from Google Drive

@@ -7,6 +7,7 @@ use App\Livewire\{AccountSettingsComponent, DashboardComponent};
 use App\Livewire\ACL\{PermissionComponent, RoleComponent, UserComponent};
 use App\Http\Controllers\GoogleDriveController;
 use App\Http\Controllers\GoogleOAuthController;
+use App\Http\Controllers\BackupDashboardController;
 
 
 
@@ -52,8 +53,19 @@ Route::middleware(['auth'])->group(function () {
 
 
 
-// from z.ai
 
-Route::get('/google-drive/upload', [GoogleDriveController::class, 'uploadForm'])->name('google-drive.upload-form');
-Route::get('/google/connect', [GoogleOAuthController::class, 'redirectToGoogle'])->name('google.auth');
-Route::get('/google/callback', [GoogleOAuthController::class, 'handleGoogleCallback'])->name('google.callback');
+// Google OAuth
+Route::get('google/auth', [GoogleOAuthController::class, 'redirectToGoogle'])->name('google.auth');
+Route::get('google/callback', [GoogleOAuthController::class, 'handleGoogleCallback'])->name('google.callback');
+
+// Backup Dashboard (add auth middleware in production)
+Route::prefix('backup')->group(function () {
+    Route::get('/', [BackupDashboardController::class, 'index'])->name('backup.dashboard');
+    Route::get('/search', [BackupDashboardController::class, 'search'])->name('backup.search');
+    Route::get('/{id}', [BackupDashboardController::class, 'show'])->name('backup.show');
+    Route::post('/trigger-queue', [BackupDashboardController::class, 'triggerQueue'])->name('backup.trigger-queue');
+    Route::post('/trigger-process', [BackupDashboardController::class, 'triggerProcess'])->name('backup.trigger-process');
+    Route::post('/retry-failed', [BackupDashboardController::class, 'retryFailed'])->name('backup.retry-failed');
+    Route::post('/{id}/restore', [BackupDashboardController::class, 'restore'])->name('backup.restore');
+    Route::get('/api/stats', [BackupDashboardController::class, 'apiStats'])->name('backup.api-stats');
+});
